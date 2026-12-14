@@ -4,9 +4,74 @@ from openai import OpenAI
 from dotenv import load_dotenv
 from tools import TOOLS, FUNCTION_MAP,run_tool
 from Utilities.utilities import log
-
+from types import SimpleNamespace
 
 load_dotenv()
+
+#Convert our collected tool calls into dict format for LLM API call
+def build_tool_calls(tool_calls):
+    payload=[]
+    for tc in tool_calls:
+        tool_call_dict={
+            "id":tc.id,
+            "type":"function",
+            "function":{
+                "name":tc.function.name,
+                "arguments":tc.function.arguments
+            }
+        }
+        payload.append(tool_call_dict)
+    return payload
+
+def stream_chat(history):
+
+    stream=client.chat.completions.create(
+        model=os.getenv("MODEL"),
+        messages=history,
+        tools=TOOLS,
+        stream=True
+    )
+    full_response=""
+    calls={}
+    label_printed=False
+
+    try:
+
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta=chunk.choices[0].delta
+
+            #1. Content Streaming: If we have content from LLM
+            if delta.content:
+                if not label_printed:
+                    print("\n🤖 Assistant: ",end="", flush=True)
+                    label_printed=True
+
+                print(delta.content , end="",flush=True)
+                full_response+=delta.content
+
+            # 2. Tool Calls
+            for tc in (delta.tool_calls or []):
+                obj=calls.setdefault(
+                    tc.index,
+                    SimpleNamespace(id=None,function=SimpleNamespace(name="",arguments="")),
+                    )
+                if tc.id:
+                    obj.id=tc.id
+                if tc.function and tc.function.name:
+                    obj.function.name+=tc.function.name
+                if tc.function and tc.function.arguments:
+                    obj.function.arguments += tc.function.arguments
+    except KeyboardInterrupt:
+        print("\n  {Forced Stopped}")
+    if label_printed:
+        print()
+    calls_list=[]
+    for key in sorted(calls):
+        calls_list.append(calls[key])
+
+    return full_response,calls_list
 
 client=OpenAI(
     base_url=os.getenv("BASE_URL"),
@@ -49,24 +114,21 @@ while True:
 
     for step in range(max_steps):
         # 1st LLM CALL
-        response=client.chat.completions.create(
-                model=os.getenv("MODEL"),
-                messages=messages,
-                tools=TOOLS,
-            )
-        
-        msg=response.choices[0].message
-  
-        if not msg.tool_calls:
+        full_response,tool_calls=stream_chat(messages)
+
+        if not tool_calls:
             break
 
-        log(f"Step {step+1}: model requested {len(msg.tool_calls)} tool calls")
+        log(f"Step {step+1}: model requested {len(tool_calls)} tool calls")
 
         # assistant's tool-call response
-        print(msg.tool_calls)
-        messages.append(msg)
+        messages.append({
+            "role":"assistant",
+            "content": full_response,
+            "tool_calls":build_tool_calls(tool_calls)
+        })
 
-        for tool_call in msg.tool_calls:
+        for tool_call in tool_calls:
             result =run_tool(tool_call)
             # tool with the result appended
             messages.append({
@@ -82,10 +144,3 @@ while True:
         })
         print(f"\n🤖 Assistant: {fallback}\n")
         continue
-
-
-    messages.append({
-        "role": "assistant",
-        "content": msg.content  
-    })
-    print("\n🤖 Assistant: " + (msg.content or "Sorry, I don't have a response for that."))
